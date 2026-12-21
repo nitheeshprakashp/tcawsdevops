@@ -15,7 +15,7 @@ class HomePageTests(TestCase):
 
     def test_home_page_renders(self):
         response = self.client.get("/")
-        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.status_code, 200)
         self.assertContains(response, "Techcake")
 
     @override_settings(APP_VERSION="test-1234")
