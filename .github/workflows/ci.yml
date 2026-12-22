@@ -97,3 +97,37 @@ jobs:
             ${{ env.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
           build-args: |
             APP_VERSION=${{ github.sha }}
+
+      
+      # Scan Docker image with Trivy
+      - name: Trivy Image Vulnerability Scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: django-v2:${{ github.sha }}
+          format: table
+          output: trivy-image-report.txt
+          exit-code: '1'
+          ignore-unfixed: false
+          vuln-type: 'os,library'
+          severity: 'CRITICAL'
+
+      # Always upload scan report
+      - name: Upload Trivy Scan Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-report-${{ github.run_id }}
+          path: trivy-image-report.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      # Push only if scan and previous steps succeeded
+      - name: Push Docker Image to ECR
+        if: success()
+        run: |
+          docker tag django-v2:${{ github.sha }} \
+            132264293773.dkr.ecr.ap-south-1.amazonaws.com/django-v2:${{ github.sha }}
+
+          docker push \
+            132264293773.dkr.ecr.ap-south-1.amazonaws.com/django-v2:${{ github.sha }}
+
