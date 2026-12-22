@@ -16,6 +16,7 @@ env:
   AWS_REGION: ap-south-1
   ECR_REPOSITORY: django-v2
   AWS_ACCOUNT_ID: "132264293773"
+  LOCAL_IMAGE: django-v2:${{ github.sha }}
 
 jobs:
   test:
@@ -43,7 +44,7 @@ jobs:
         run: python manage.py test
 
   build:
-    name: Build and Push Docker Image
+    name: Build, Scan and Push Docker Image
     needs: test
     runs-on: ubuntu-latest
 
@@ -75,35 +76,23 @@ jobs:
               ref: claims.ref
             }, null, 2));
 
-      - name: Configure AWS credentials using OIDC
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-          audience: sts.amazonaws.com
-          output-env-credentials: true
-
-      - name: Login to Amazon ECR
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: aws-actions/amazon-ecr-login@v2
-
+      # Build locally. DO NOT PUSH YET.
       - name: Build Docker image
         uses: docker/build-push-action@v6
         with:
           context: .
-          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-          tags: |
-            ${{ env.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
+          push: false
+          load: true
+          tags: ${{ env.LOCAL_IMAGE }}
           build-args: |
             APP_VERSION=${{ github.sha }}
 
-      
-      # Scan Docker image with Trivy
+      # Scan local image before ECR push
       - name: Trivy Image Vulnerability Scan
-        uses: aquasecurity/trivy-action@v0.28.0
+        id: trivy
+        uses: aquasecurity/trivy-action@0.28.0
         with:
-          image-ref: django-v2:${{ github.sha }}
+          image-ref: ${{ env.LOCAL_IMAGE }}
           format: table
           output: trivy-image-report.txt
           exit-code: '1'
@@ -111,23 +100,35 @@ jobs:
           vuln-type: 'os,library'
           severity: 'CRITICAL'
 
-      # Always upload scan report
+      # Upload report even when Trivy fails
       - name: Upload Trivy Scan Report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: trivy-report-${{ github.run_id }}
           path: trivy-image-report.txt
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 14
 
-      # Push only if scan and previous steps succeeded
+      # Authenticate to AWS only after successful scan
+      - name: Configure AWS credentials using OIDC
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && success()
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          audience: sts.amazonaws.com
+
+      - name: Login to Amazon ECR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && success()
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # Push only after successful vulnerability scan
       - name: Push Docker Image to ECR
-        if: success()
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && success()
         run: |
-          docker tag django-v2:${{ github.sha }} \
-            132264293773.dkr.ecr.ap-south-1.amazonaws.com/django-v2:${{ github.sha }}
+          ECR_URI="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPOSITORY}"
 
-          docker push \
-            132264293773.dkr.ecr.ap-south-1.amazonaws.com/django-v2:${{ github.sha }}
+          docker tag "${LOCAL_IMAGE}" "${ECR_URI}:${GITHUB_SHA}"
 
+          docker push "${ECR_URI}:${GITHUB_SHA}"
