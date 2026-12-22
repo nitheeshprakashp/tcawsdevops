@@ -19,6 +19,10 @@ env:
   LOCAL_IMAGE: django-v2:${{ github.sha }}
 
 jobs:
+
+  # ---------------------------------------
+  # JOB 1: DJANGO TESTS
+  # ---------------------------------------
   test:
     name: Django Tests
     runs-on: ubuntu-latest
@@ -43,6 +47,10 @@ jobs:
           APP_VERSION: ${{ github.sha }}
         run: python manage.py test
 
+
+  # ---------------------------------------
+  # JOB 2: BUILD, SCAN AND PUSH
+  # ---------------------------------------
   build:
     name: Build, Scan and Push Docker Image
     needs: test
@@ -53,30 +61,17 @@ jobs:
       id-token: write
 
     steps:
+
       - name: Checkout source
         uses: actions/checkout@v4
 
+
+      # Docker Buildx
       - name: Configure Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Debug GitHub OIDC claims
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const token = await core.getIDToken('sts.amazonaws.com');
-            const claims = JSON.parse(
-              Buffer.from(token.split('.')[1], 'base64url').toString()
-            );
 
-            core.info(JSON.stringify({
-              iss: claims.iss,
-              aud: claims.aud,
-              sub: claims.sub,
-              repository: claims.repository,
-              ref: claims.ref
-            }, null, 2));
-
-      # Build locally. DO NOT PUSH YET.
+      # Build image locally without pushing
       - name: Build Docker image
         uses: docker/build-push-action@v6
         with:
@@ -87,10 +82,13 @@ jobs:
           build-args: |
             APP_VERSION=${{ github.sha }}
 
-      # Scan local image before ECR push
+
+      # ---------------------------------------
+      # TRIVY SECURITY SCAN
+      # ---------------------------------------
       - name: Trivy Image Vulnerability Scan
         id: trivy
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: ${{ env.LOCAL_IMAGE }}
           format: table
@@ -100,7 +98,8 @@ jobs:
           vuln-type: 'os,library'
           severity: 'CRITICAL'
 
-      # Upload report even when Trivy fails
+
+      # Always upload report, including failed scans
       - name: Upload Trivy Scan Report
         if: always()
         uses: actions/upload-artifact@v4
@@ -110,7 +109,10 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-      # Authenticate to AWS only after successful scan
+
+      # ---------------------------------------
+      # AWS OIDC AUTHENTICATION
+      # ---------------------------------------
       - name: Configure AWS credentials using OIDC
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && success()
         uses: aws-actions/configure-aws-credentials@v4
@@ -119,11 +121,16 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
           audience: sts.amazonaws.com
 
+
+      # Login to ECR
       - name: Login to Amazon ECR
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && success()
         uses: aws-actions/amazon-ecr-login@v2
 
-      # Push only after successful vulnerability scan
+
+      # ---------------------------------------
+      # PUSH ONLY AFTER SUCCESSFUL SCAN
+      # ---------------------------------------
       - name: Push Docker Image to ECR
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && success()
         run: |
