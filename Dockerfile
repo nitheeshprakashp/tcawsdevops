@@ -1,5 +1,5 @@
 # Stage 1: Build dependencies
-FROM python:3.12-slim-bookworm AS builder
+FROM python:3.12-slim-trixie AS builder
 
 WORKDIR /build
 
