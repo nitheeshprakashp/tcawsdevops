@@ -58,7 +58,7 @@ services:
     healthcheck:
       test:
         - CMD-SHELL
-        - "wget --no-check-certificate -q --spider https://127.0.0.1/ || exit 1"
+        - "wget --no-check-certificate -q --spider --header='Host: djangov2.tc-2026-0009.nixlabs.in' https://127.0.0.1/health || exit 1"
       interval: 30s
       timeout: 10s
       retries: 3
