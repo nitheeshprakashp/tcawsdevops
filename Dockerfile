@@ -37,4 +37,4 @@ USER appuser
 EXPOSE 8000
 
 ENTRYPOINT ["gunicorn"]
-CMD ["--workers", "2", "--bind", "0.0.0.0:8000", "--worker-tmp-dir", "/tmp", "invalid_site.wsgi:application"]
+CMD ["--workers", "2", "--bind", "0.0.0.0:8000", "--worker-tmp-dir", "/tmp", "techcake_site.wsgi:application"]
