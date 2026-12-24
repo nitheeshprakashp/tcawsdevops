@@ -139,7 +139,7 @@ jobs:
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
+          aws-region: ap-south-1
           audience: sts.amazonaws.com
 
       - name: Deploy using SSM
@@ -151,7 +151,7 @@ jobs:
           COMMAND_ID=$(aws ssm send-command \
             --instance-ids "$INSTANCE_ID" \
             --document-name "AWS-RunShellScript" \
-            --parameters "commands=[\"/opt/django-v3-deploy/deploy.sh ${GITHUB_SHA}\"]" \
+            --parameters "commands=[\"set -x; /bin/bash /opt/django-v3-deploy/deploy.sh ${GITHUB_SHA}\"]" \
             --query "Command.CommandId" \
             --output text)
 
@@ -166,21 +166,17 @@ jobs:
 
             echo "Deployment status: $STATUS"
 
-            if [ "$STATUS" = "Success" ]; then
-              aws ssm get-command-invocation \
-                --command-id "$COMMAND_ID" \
-                --instance-id "$INSTANCE_ID" \
-                --query "StandardOutputContent" \
-                --output text
-              exit 0
-            fi
+            if [[ "$STATUS" == "Success" || "$STATUS" == "Failed" || "$STATUS" == "TimedOut" || "$STATUS" == "Cancelled" ]]; then
 
-            if [[ "$STATUS" =~ ^(Failed|Cancelled|TimedOut|Cancelling)$ ]]; then
+              echo "========== SSM COMMAND RESULT =========="
+
               aws ssm get-command-invocation \
                 --command-id "$COMMAND_ID" \
                 --instance-id "$INSTANCE_ID" \
                 --output json
-              exit 1
+
+              [[ "$STATUS" == "Success" ]] || exit 1
+              exit 0
             fi
 
             sleep 5
