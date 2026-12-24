@@ -12,6 +12,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: django-v3-production
+  cancel-in-progress: false
+
 env:
   AWS_REGION: ap-south-1
   ECR_REPOSITORY: django-v2
@@ -20,9 +24,7 @@ env:
 
 jobs:
 
-  # ---------------------------------------
   # JOB 1: DJANGO TESTS
-  # ---------------------------------------
   test:
     name: Django Tests
     runs-on: ubuntu-latest
@@ -48,9 +50,7 @@ jobs:
         run: python manage.py test
 
 
-  # ---------------------------------------
   # JOB 2: BUILD, SCAN AND PUSH
-  # ---------------------------------------
   build:
     name: Build, Scan and Push Docker Image
     needs: test
@@ -61,17 +61,12 @@ jobs:
       id-token: write
 
     steps:
-
       - name: Checkout source
         uses: actions/checkout@v4
 
-
-      # Docker Buildx
       - name: Configure Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-
-      # Build image locally without pushing
       - name: Build Docker image
         uses: docker/build-push-action@v6
         with:
@@ -82,10 +77,7 @@ jobs:
           build-args: |
             APP_VERSION=${{ github.sha }}
 
-
-      # ---------------------------------------
       # TRIVY SECURITY SCAN
-      # ---------------------------------------
       - name: Trivy Image Vulnerability Scan
         id: trivy
         uses: aquasecurity/trivy-action@v0.36.0
@@ -98,8 +90,6 @@ jobs:
           vuln-type: 'os,library'
           severity: 'CRITICAL'
 
-
-      # Always upload report, including failed scans
       - name: Upload Trivy Scan Report
         if: always()
         uses: actions/upload-artifact@v4
@@ -109,10 +99,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-
-      # ---------------------------------------
       # AWS OIDC AUTHENTICATION
-      # ---------------------------------------
       - name: Configure AWS credentials using OIDC
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && success()
         uses: aws-actions/configure-aws-credentials@v4
@@ -121,16 +108,11 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
           audience: sts.amazonaws.com
 
-
-      # Login to ECR
       - name: Login to Amazon ECR
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && success()
         uses: aws-actions/amazon-ecr-login@v2
 
-
-      # ---------------------------------------
       # PUSH ONLY AFTER SUCCESSFUL SCAN
-      # ---------------------------------------
       - name: Push Docker Image to ECR
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && success()
         run: |
@@ -141,6 +123,7 @@ jobs:
           docker push "${ECR_URI}:${GITHUB_SHA}"
 
 
+  # JOB 3: DEPLOY THROUGH AWS SYSTEMS MANAGER
   deploy:
     name: Deploy to EC2 through SSM
     needs: build
@@ -156,13 +139,15 @@ jobs:
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
-          aws-region: ap-south-1
+          aws-region: ${{ env.AWS_REGION }}
           audience: sts.amazonaws.com
 
       - name: Deploy using SSM
         env:
           INSTANCE_ID: i-0276c17029740b66b
         run: |
+          set -euo pipefail
+
           COMMAND_ID=$(aws ssm send-command \
             --instance-ids "$INSTANCE_ID" \
             --document-name "AWS-RunShellScript" \
