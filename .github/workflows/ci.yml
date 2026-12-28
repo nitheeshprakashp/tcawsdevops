@@ -127,7 +127,7 @@ jobs:
   deploy:
     name: Deploy to EC2 through SSM
     needs: build
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: false
     runs-on: ubuntu-latest
 
     permissions:
