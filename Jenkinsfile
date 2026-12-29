@@ -1,9 +1,11 @@
+
 pipeline {
     agent any
 
     options {
         timestamps()
         disableConcurrentBuilds()
+        timeout(time: 30, unit: 'MINUTES')
     }
 
     environment {
@@ -12,18 +14,26 @@ pipeline {
         ECR_URI       = '132264293773.dkr.ecr.ap-south-1.amazonaws.com/django-v2'
         INSTANCE_ID   = 'i-0276c17029740b66b'
         HEALTH_URL    = 'https://djangov2.tc-2026-0009.nixlabs.in/health'
+        IMAGE_TAG     = ''
+        COMMIT_SHA    = ''
+        IMAGE_NAME    = ''
     }
 
     stages {
+
         stage('Checkout') {
             steps {
                 checkout scm
+
                 script {
                     env.COMMIT_SHA = sh(
                         script: 'git rev-parse HEAD',
                         returnStdout: true
                     ).trim()
-                    env.IMAGE_URI = "${env.ECR_URI}:${env.COMMIT_SHA}"
+
+                    env.IMAGE_TAG = env.COMMIT_SHA
+                    env.IMAGE_NAME = "${env.ECR_URI}:${env.COMMIT_SHA}"
+
                     echo "Building commit: ${env.COMMIT_SHA}"
                 }
             }
@@ -38,7 +48,7 @@ pipeline {
                       -e DB_ENGINE=sqlite \
                       -e APP_VERSION="$COMMIT_SHA" \
                       python:3.12-slim \
-                      bash -c "pip install -r requirements.txt && python manage.py test"
+                      bash -c "pip install -r requirements.txt && echo 'INTENTIONAL FAILURE TEST' && exit 1"
                 '''
             }
         }
@@ -48,7 +58,7 @@ pipeline {
                 sh '''
                     docker build \
                       --build-arg APP_VERSION="$COMMIT_SHA" \
-                      -t "$IMAGE_URI" .
+                      -t "$IMAGE_NAME" .
                 '''
             }
         }
@@ -58,10 +68,15 @@ pipeline {
                 sh '''
                     trivy image \
                       --severity CRITICAL \
-                      --exit-code 1 \
+                      --exit-code 0 \
                       --format table \
                       --output trivy-report.txt \
-                      "$IMAGE_URI"
+                      "$IMAGE_NAME"
+
+                    trivy image \
+                      --severity CRITICAL \
+                      --exit-code 1 \
+                      "$IMAGE_NAME"
                 '''
             }
         }
@@ -69,94 +84,101 @@ pipeline {
         stage('Push') {
             steps {
                 sh '''
-                    set -e
-                    $AWS_CLI ecr get-login-password --region "$AWS_REGION" |
-                      docker login --username AWS --password-stdin \
-                      132264293773.dkr.ecr.ap-south-1.amazonaws.com
+                    $AWS_CLI ecr get-login-password \
+                      --region "$AWS_REGION" |
+                    docker login \
+                      --username AWS \
+                      --password-stdin "$ECR_URI"
 
-                    docker push "$IMAGE_URI"
+                    docker push "$IMAGE_NAME"
                 '''
             }
         }
 
         stage('Deploy') {
             steps {
-                sh '''
-                    set -e
+                script {
+                    def commandId = sh(
+                        script: """
+                            $AWS_CLI ssm send-command \
+                              --region ${AWS_REGION} \
+                              --instance-ids ${INSTANCE_ID} \
+                              --document-name AWS-RunShellScript \
+                              --parameters 'commands=["sudo /opt/django-v3-deploy/deploy.sh ${COMMIT_SHA}"]' \
+                              --query 'Command.CommandId' \
+                              --output text
+                        """,
+                        returnStdout: true
+                    ).trim()
 
-                    COMMAND_ID=$($AWS_CLI ssm send-command \
-                      --instance-ids "$INSTANCE_ID" \
-                      --document-name AWS-RunShellScript \
-                      --parameters "commands=[\\"/bin/bash /opt/django-v3-deploy/deploy.sh $COMMIT_SHA\\"]" \
-                      --region "$AWS_REGION" \
-                      --query 'Command.CommandId' \
-                      --output text)
+                    echo "SSM Command ID: ${commandId}"
 
-                    echo "SSM Command: $COMMAND_ID"
+                    def status = 'Pending'
 
-                    for i in $(seq 1 120); do
-                      STATUS=$($AWS_CLI ssm get-command-invocation \
-                        --command-id "$COMMAND_ID" \
-                        --instance-id "$INSTANCE_ID" \
-                        --region "$AWS_REGION" \
-                        --query Status --output text 2>/dev/null || echo Pending)
+                    for (int i = 0; i < 120; i++) {
+                        sleep(time: 5, unit: 'SECONDS')
 
-                      echo "Deployment status: $STATUS"
+                        status = sh(
+                            script: """
+                                $AWS_CLI ssm get-command-invocation \
+                                  --region ${AWS_REGION} \
+                                  --command-id ${commandId} \
+                                  --instance-id ${INSTANCE_ID} \
+                                  --query Status \
+                                  --output text 2>/dev/null || echo Pending
+                            """,
+                            returnStdout: true
+                        ).trim()
 
-                      case "$STATUS" in
-                        Success)
-                          $AWS_CLI ssm get-command-invocation \
-                            --command-id "$COMMAND_ID" \
-                            --instance-id "$INSTANCE_ID" \
-                            --region "$AWS_REGION" \
-                            --output json
-                          exit 0
-                          ;;
-                        Failed|TimedOut|Cancelled)
-                          $AWS_CLI ssm get-command-invocation \
-                            --command-id "$COMMAND_ID" \
-                            --instance-id "$INSTANCE_ID" \
-                            --region "$AWS_REGION" \
-                            --output json || true
-                          exit 1
-                          ;;
-                      esac
+                        echo "Deployment status: ${status}"
 
-                      sleep 5
-                    done
+                        if (status == 'Success') {
+                            break
+                        }
 
-                    echo "SSM deployment timed out."
-                    exit 1
-                '''
+                        if (['Failed', 'TimedOut', 'Cancelled'].contains(status)) {
+                            error("SSM deployment failed: ${status}")
+                        }
+                    }
+
+                    if (status != 'Success') {
+                        error("SSM deployment timed out: ${status}")
+                    }
+
+                    sh """
+                        $AWS_CLI ssm get-command-invocation \
+                          --region ${AWS_REGION} \
+                          --command-id ${commandId} \
+                          --instance-id ${INSTANCE_ID} \
+                          --query StandardOutputContent \
+                          --output text
+                    """
+                }
             }
         }
 
         stage('Verify') {
             steps {
                 sh '''
-                    set -e
+                    for i in $(seq 1 12); do
+                        RESPONSE=$(curl -ksS --max-time 10 "$HEALTH_URL" || true)
 
-                    for i in $(seq 1 18); do
-                      RESPONSE=$(curl -fsS --max-time 10 "$HEALTH_URL" || true)
+                        echo "Health response: $RESPONSE"
 
-                      if [ -n "$RESPONSE" ] && \
-                         echo "$RESPONSE" | python3 -c '
-import json,sys
-d=json.load(sys.stdin)
-assert d.get("status") == "ok"
-assert d.get("version") == "'"$COMMIT_SHA"'"
-'
-                      then
-                        echo "Verified deployed SHA: $COMMIT_SHA"
-                        echo "$RESPONSE"
-                        exit 0
-                      fi
+                        if echo "$RESPONSE" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+sys.exit(0 if data.get("status") == "ok"
+         and data.get("version") == sys.argv[1] else 1)
+' "$COMMIT_SHA"; then
+                            echo "Deployment verified successfully."
+                            exit 0
+                        fi
 
-                      echo "Health verification attempt $i/18 failed."
-                      sleep 5
+                        sleep 10
                     done
 
-                    echo "ERROR: Application health verification failed."
+                    echo "Deployment verification failed."
                     exit 1
                 '''
             }
@@ -165,8 +187,18 @@ assert d.get("version") == "'"$COMMIT_SHA"'"
 
     post {
         always {
-            archiveArtifacts artifacts: 'trivy-report.txt',
-                             allowEmptyArchive: true
+            archiveArtifacts(
+                artifacts: 'trivy-report.txt',
+                allowEmptyArchive: true
+            )
+        }
+
+        success {
+            echo "Pipeline completed successfully."
+        }
+
+        failure {
+            echo "Pipeline failed. Check the failed stage and console output."
         }
     }
 }
